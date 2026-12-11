@@ -77,7 +77,8 @@ function Restore-One($Row) {
         [IO.File]::SetCreationTimeUtc($temp,$created)
         [IO.File]::SetLastWriteTimeUtc($temp,$written)
         [IO.File]::SetLastAccessTimeUtc($temp,$accessed)
-        [IO.File]::SetAccessControl($temp,$acl)
+        # Set-Acl utilise le privilege de restauration du fournisseur Windows.
+        Set-Acl -LiteralPath $temp -AclObject $acl -ErrorAction Stop
         if ((Get-KeySDDL $temp) -cne $Row.SDDL) { throw 'SDDL restaure non identique ; intervention manuelle requise.' }
         $info = [IO.FileInfo]::new($temp)
         if ($info.CreationTimeUtc.Ticks -ne $created.Ticks -or $info.LastWriteTimeUtc.Ticks -ne $written.Ticks -or
