@@ -1,0 +1,3 @@
+**Title:** C: Drive Saturation – Massive RSA Key Accumulation (MachineKeys)
+
+**Description:** The Windows Server 2016 server has accumulated approximately 15 million RSA key files in the MachineKeys directory, leaving only 3.33% of free disk space on the C: drive. The suspected cause is the repeated loading of PFX certificates by IIS applications and PowerShell scripts. An audit of essential RSA keys and the secure quarantine of unused key containers are required.
