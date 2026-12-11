@@ -1,0 +1,26 @@
+# Donnees locales : ne jamais publier
+/Reports/*
+!/Reports/.gitkeep
+/Logs/*
+!/Logs/.gitkeep
+/Checkpoints/*
+!/Checkpoints/.gitkeep
+/Quarantine/*
+!/Quarantine/.gitkeep
+
+# Certificats, cles, traces et secrets
+*.pfx
+*.p12
+*.key
+*.pem
+*.pvk
+*.snk
+*.cer
+*.crt
+*.csv
+*.log
+*.etl
+*.pml
+*.zip
+.env
+.env.*
