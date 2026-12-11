@@ -2,7 +2,7 @@
 
 ## Objet
 
-Phase 1 : inventorier les fichiers RSA à conserver dans `C:\ProgramData\Microsoft\Crypto\RSA\MachineKeys` sur Windows Server 2016 avec IIS. Aucun script de déplacement, de suppression ou de restauration n'est inclus dans cette version.
+Phase 1 : inventorier les fichiers RSA à conserver dans `C:\ProgramData\Microsoft\Crypto\RSA\MachineKeys` sur Windows Server 2016 avec IIS. Phase 2 : simulation, quarantaine réversible et restauration (version pilote, non testée sous Windows Server 2016). Aucune suppression définitive du coffre n'est incluse.
 
 ## Prérequis
 
@@ -22,14 +22,17 @@ MachineKeys-Cleanup/
 │   ├── 01-Audit-WindowsStore.ps1
 │   ├── 02-Audit-IIS.ps1
 │   ├── 03-Audit-SystemKeys.ps1
-│   └── 04-Merge-Exclusions.ps1
+│   ├── 04-Merge-Exclusions.ps1
+│   ├── Quarantine.Common.ps1
+│   ├── 05-Quarantine-Keys.ps1
+│   └── 06-Restore-Keys.ps1
 ├── Reports/
 ├── Logs/
 ├── Checkpoints/
 └── Quarantine/
 ```
 
-Les répertoires Checkpoints et Quarantine sont réservés aux phases suivantes. Les fichiers `.gitkeep` permettent de conserver les dossiers vides dans Git.
+Les répertoires Checkpoints et Quarantine sont destinés aux phases de quarantaine et de reprise. Les fichiers `.gitkeep` permettent de conserver les dossiers vides dans Git.
 
 ## Exécution
 
@@ -79,3 +82,7 @@ Le futur nettoyage devra respecter les noms exacts ET les motifs protégés. Exa
 - [Microsoft — chiffrement des mots de passe IIS](https://learn.microsoft.com/fr-fr/iis/manage/configuring-security/using-encryption-to-protect-passwords)
 - [Microsoft — CspKeyContainerInfo](https://learn.microsoft.com/fr-fr/dotnet/api/system.security.cryptography.cspkeycontainerinfo)
 - [Microsoft — Netsh HTTP](https://learn.microsoft.com/fr-fr/windows-server/networking/technologies/netsh/netsh-http)
+
+## Phase de quarantaine
+
+Voir [README-Quarantaine.md](README-Quarantaine.md) pour les nouveaux scripts, la sélection directe à partir des exclusions, la copie test facultative, le déplacement direct, la reprise et la restauration. Les scripts 01 à 04 restent inchangés.
