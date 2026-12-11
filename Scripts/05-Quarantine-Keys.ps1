@@ -125,6 +125,7 @@ try {
     $preparedLog = Join-Path $run 'Quarantine_Prepared.csv'
     $successLog = Join-Path $run 'Quarantine_Success.csv'
     $errorLog = Join-Path $run 'Quarantine_Errors.csv'
+    $skippedLog = Join-Path $run 'Quarantine_Skipped.csv'
     $checkpointLog = Join-Path $run 'Checkpoint.csv'
     $helper = Join-Path $PSScriptRoot 'Quarantine.Common.ps1'
     $pool = [RunspaceFactory]::CreateRunspacePool(1,$Threads)
@@ -237,21 +238,56 @@ try {
     }
     $batchNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $scanErrors = [Collections.Generic.List[object]]::new()
+    $skippedRows = [Collections.Generic.List[object]]::new()
+
+    # Journal des exclusions : ecriture tamponnee, sans I/O par fichier.
+    function Flush-Skipped {
+        if ($skippedRows.Count -eq 0) { return }
+        Write-Journal $skippedLog $skippedRows.ToArray()
+        $skippedRows.Clear()
+    }
+
+    function Add-Skipped($Name, $Reason) {
+        $stats.Skipped++
+        $skippedRows.Add([PSCustomObject]@{
+            FileName = [string]$Name
+            FullPath = "$QSource\$Name"
+            Reason   = $Reason
+        })
+    }
+
     try {
         Get-Candidates | ForEach-Object {
+            if ($skippedRows.Count -ge 4096) { Flush-Skipped }
             $r = $_
             $stats.Examined++
             if ($r.ComputerName -ne $env:COMPUTERNAME) { throw 'Ligne issue d un autre serveur.' }
             if ($Mode -eq 'Retry' -and $r.Status -ne 'ERROR') { throw 'Ligne Retry non valide.' }
-            if ($r.FileName -notmatch $QNamePattern -or (Test-Protected $r.FileName)) { $stats.Skipped++; return }
+            if ($r.FileName -notmatch $QNamePattern) {
+                Add-Skipped $r.FileName 'INVALID_FILENAME'; return
+            }
+            if (Test-Protected $r.FileName) {
+                $reason = if ($exact.Contains($r.FileName)) { 'PROTECTED' } else { 'PROTECTED_PATTERN' }
+                Add-Skipped $r.FileName $reason; return
+            }
             $path = Join-Path $QSource $r.FileName
             try {
                 $f = [IO.FileInfo]::new($path)
                 $attributes = [IO.File]::GetAttributes($path)
-                if ($attributes -band [IO.FileAttributes]'Directory,ReparsePoint') { $stats.Skipped++; return }
+                if ($attributes -band [IO.FileAttributes]::ReparsePoint) {
+                    Add-Skipped $r.FileName 'REPARSE_POINT'; return
+                }
+                if ($attributes -band [IO.FileAttributes]::Directory) {
+                    Add-Skipped $r.FileName 'DIRECTORY'; return
+                }
                 $f.Refresh()
                 $cutoff = [DateTime]::UtcNow.AddHours(-$MinAgeHours)
-                if ($f.Length -le 0 -or $f.Length -gt 1MB -or $f.CreationTimeUtc -gt $cutoff -or $f.LastWriteTimeUtc -gt $cutoff) { $stats.Skipped++; return }
+                if ($f.Length -le 0 -or $f.Length -gt 1MB) {
+                    Add-Skipped $r.FileName 'INVALID_SIZE'; return
+                }
+                if ($f.CreationTimeUtc -gt $cutoff -or $f.LastWriteTimeUtc -gt $cutoff) {
+                    Add-Skipped $r.FileName 'TOO_RECENT'; return
+                }
                 $fresh = [PSCustomObject]@{
                     ComputerName=$env:COMPUTERNAME; FileName=$r.FileName; Length=$f.Length
                     CreationUtcTicks=$f.CreationTimeUtc.Ticks; LastWriteUtcTicks=$f.LastWriteTimeUtc.Ticks
@@ -262,7 +298,9 @@ try {
                 $r = $fresh
             }
             catch {
-                if ($_.Exception.GetBaseException() -is [IO.FileNotFoundException]) { $stats.Skipped++; return }
+                if ($_.Exception.GetBaseException() -is [IO.FileNotFoundException]) {
+                    Add-Skipped $r.FileName 'FILE_NOT_FOUND'; return
+                }
                 if ($_.Exception.GetBaseException() -is [IO.DirectoryNotFoundException]) { throw }
                 $scanErrors.Add((New-Outcome $r 'ERROR' $_.Exception.GetBaseException().Message))
                 $stats.Errors++
@@ -270,7 +308,8 @@ try {
                 if ($MaxErrors -gt 0 -and $stats.Errors -ge $MaxErrors) { $stats.Stop=$true; throw 'MKC_STOP_OBJECTIF' }
                 return
             }
-            if ($batchNames.Add($r.FileName)) { $batch.Add($r); $stats.Queued++ } else { $stats.Skipped++ }
+            if ($batchNames.Add($r.FileName)) { $batch.Add($r); $stats.Queued++ }
+            else { Add-Skipped $r.FileName 'DUPLICATE_IN_BATCH' }
             $limitReached = $MaxFiles -gt 0 -and $stats.Queued -ge $MaxFiles
             if ($batch.Count -ge $BatchSize -or $limitReached) {
                 Invoke-Batch
@@ -281,7 +320,10 @@ try {
         if (-not $stats.Stop) { Invoke-Batch }
     }
     catch { if ($_.Exception.Message -ne 'MKC_STOP_OBJECTIF') { throw } }
-    finally { Write-Journal $errorLog $scanErrors.ToArray() }
+    finally {
+        try { Write-Journal $errorLog $scanErrors.ToArray() }
+        finally { Flush-Skipped }
+    }
     Write-Host "Termine : $($stats.Examined) examines, $($stats.Prepared) copies, $($stats.Removed) retires, $($stats.Errors) erreurs, $($stats.Skipped) ignores." -ForegroundColor Cyan
 }
 finally {
