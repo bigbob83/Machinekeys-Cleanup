@@ -46,14 +46,75 @@ function Assert-VaultAcl($Path, [switch]$Root) {
     if (-not ($full['S-1-5-18'] -and $full['S-1-5-32-544'])) { throw "ACL du coffre incomplete : $Path" }
 }
 
+# Securiser uniquement les chemins du projet, si necessaire.
+function Initialize-ProjectAcl($Path, [switch]$Root) {
+    $Path = [IO.Path]::GetFullPath($Path)
+    if ($Path -ne $QRoot -and -not $Path.StartsWith("$QRoot\",[StringComparison]::OrdinalIgnoreCase)) {
+        throw "Chemin hors projet : $Path"
+    }
+    Assert-PlainPath $Path
+
+    try {
+        Assert-VaultAcl $Path -Root:$Root
+        return
+    }
+    catch {
+        Write-Host "Securisation NTFS : $Path" -ForegroundColor Cyan
+    }
+
+    $isDir = [IO.Directory]::Exists($Path)
+    $acl = if ($isDir) { [Security.AccessControl.DirectorySecurity]::new() }
+           else { [Security.AccessControl.FileSecurity]::new() }
+    $acl.SetAccessRuleProtection($true,$false)
+    $acl.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
+
+    foreach ($sid in 'S-1-5-18','S-1-5-32-544') {
+        $identity = [Security.Principal.SecurityIdentifier]::new($sid)
+        $inherit = if ($isDir) { [Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit' }
+                   else { [Security.AccessControl.InheritanceFlags]::None }
+        $rule = [Security.AccessControl.FileSystemAccessRule]::new(
+            $identity,
+            [Security.AccessControl.FileSystemRights]::FullControl,
+            $inherit,
+            [Security.AccessControl.PropagationFlags]::None,
+            [Security.AccessControl.AccessControlType]::Allow)
+        $acl.AddAccessRule($rule)
+    }
+
+    if ($isDir) { [IO.Directory]::SetAccessControl($Path,$acl) }
+    else { [IO.File]::SetAccessControl($Path,$acl) }
+
+    # Ne jamais poursuivre si la securisation a echoue.
+    Assert-VaultAcl $Path -Root
+}
+
 function Initialize-Vault {
     Assert-PlainPath $QSource
-    Assert-PlainPath $QRoot
-    Assert-VaultAcl $QRoot
+    Initialize-ProjectAcl $QRoot -Root
+
+    # Corriger aussi les ACL explicites des dossiers et rapports existants.
+    foreach ($name in 'Scripts','Reports','Logs','Checkpoints') {
+        $dir = Join-Path $QRoot $name
+        if ([IO.Directory]::Exists($dir)) { Initialize-ProjectAcl $dir }
+    }
+    $reports = Join-Path $QRoot 'Reports'
+    foreach ($name in '01_Exclusions_Store.csv','02_Exclusions_Bindings.csv',
+        '03_Exclusions_Systeme.csv','04_RSA_A_Conserver.csv','04_Verifications.csv') {
+        $path = Join-Path $reports $name
+        if ([IO.File]::Exists($path)) { Initialize-ProjectAcl $path }
+    }
+    $scripts = Join-Path $QRoot 'Scripts'
+    foreach ($name in 'Common.ps1','Quarantine.Common.ps1','01-Audit-WindowsStore.ps1',
+        '02-Audit-IIS.ps1','03-Audit-SystemKeys.ps1','04-Merge-Exclusions.ps1',
+        '05-Quarantine-Keys.ps1','06-Restore-Keys.ps1') {
+        $path = Join-Path $scripts $name
+        if ([IO.File]::Exists($path)) { Initialize-ProjectAcl $path }
+    }
+
     $parent = Split-Path -Parent $QVault
     if (-not [IO.Directory]::Exists($parent)) { [void][IO.Directory]::CreateDirectory($parent) }
-    Assert-PlainPath $parent
-    Assert-VaultAcl $parent
+    Initialize-ProjectAcl $parent
+
     if (-not [IO.Directory]::Exists($QVault)) {
         $acl = [Security.AccessControl.DirectorySecurity]::new()
         $acl.SetAccessRuleProtection($true,$false)
@@ -69,13 +130,11 @@ function Initialize-Vault {
         }
         [void][IO.Directory]::CreateDirectory($QVault,$acl)
     }
-    Assert-PlainPath $QVault
-    Assert-VaultAcl $QVault -Root
+    Initialize-ProjectAcl $QVault -Root
     foreach ($name in 'Data','Runs') {
         $dir = Join-Path $QVault $name
         [void][IO.Directory]::CreateDirectory($dir)
-        Assert-PlainPath $dir
-        Assert-VaultAcl $dir
+        Initialize-ProjectAcl $dir
     }
 }
 
