@@ -15,6 +15,7 @@ param(
     [switch]$AllowOnline
 )
 
+$sessionClock = [Diagnostics.Stopwatch]::StartNew()
 . "$PSScriptRoot\Quarantine.Common.ps1"
 Assert-Admin
 $reports = Join-Path $QRoot 'Reports'
@@ -333,4 +334,9 @@ finally {
     $lock.Dispose()
     Write-Progress -Activity "Quarantaine ($Mode, $Threads threads)" -Completed
     Write-Host "Journaux de cette execution : $run" -ForegroundColor Cyan
+
+    $sessionClock.Stop()
+    $elapsed = $sessionClock.Elapsed
+    $duration = '{0:00} h {1:00} min {2:00} s' -f [Math]::Floor($elapsed.TotalHours), $elapsed.Minutes, $elapsed.Seconds
+    Write-Host "Duree totale de la session : $duration" -ForegroundColor Cyan
 }
