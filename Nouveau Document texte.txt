@@ -1,0 +1,47 @@
+$Drive = 'C'
+$Interval = 10
+$WarningGB = 15
+$CriticalGB = 5
+
+$Initial = [IO.DriveInfo]::new($Drive).AvailableFreeSpace
+$Previous = $Initial
+
+while ($true) {
+
+    $Disk = [IO.DriveInfo]::new($Drive)
+    $Free = $Disk.AvailableFreeSpace
+    $FreeGB = $Free / 1GB
+    $Percent = ($Free / $Disk.TotalSize) * 100
+
+    $DeltaMB = ($Free - $Previous) / 1MB
+    $TotalMB = ($Free - $Initial) / 1MB
+
+    $Color = 'Green'
+    $Status = 'OK'
+
+    if ($FreeGB -le $CriticalGB) {
+        $Color = 'Red'
+        $Status = 'CRITIQUE'
+    }
+    elseif ($FreeGB -le $WarningGB) {
+        $Color = 'Yellow'
+        $Status = 'ALERTE'
+    }
+
+    $Message = "{0} | {1}: Libre : {2:F3} Go ({3:F2} %) | {4}" -f `
+        (Get-Date -Format 'dd/MM/yyyy HH:mm:ss'),
+        $Drive, $FreeGB, $Percent, $Status
+
+    Write-Host $Message -ForegroundColor $Color
+
+    $DeltaColor = 'Gray'
+    if ($DeltaMB -gt 0) { $DeltaColor = 'Green' }
+    if ($DeltaMB -lt 0) { $DeltaColor = 'Red' }
+
+    Write-Host ("  Variation : {0:+0.00;-0.00;0} Mo | Depuis lancement : {1:+0.00;-0.00;0} Mo" -f `
+        $DeltaMB, $TotalMB) -ForegroundColor $DeltaColor
+
+    $Previous = $Free
+
+    Start-Sleep -Seconds $Interval
+}
