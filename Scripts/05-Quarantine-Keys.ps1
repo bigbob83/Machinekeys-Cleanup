@@ -104,12 +104,16 @@ if ($Mode -eq 'Retry') {
     }
 }
 
+Write-Host "[$(Get-Date -Format HH:mm:ss)] Initialisation du coffre et controle ACL..." -ForegroundColor Cyan
 Initialize-Vault
+Write-Host "[$(Get-Date -Format HH:mm:ss)] Coffre initialise. Verification des rapports..." -ForegroundColor Cyan
 Assert-VaultAcl $reports
 Assert-VaultAcl $master
 if ($reviewHash) { Assert-VaultAcl $review }
 if ($Mode -eq 'Retry') { Assert-VaultAcl $inputPath }
+Write-Host "[$(Get-Date -Format HH:mm:ss)] Acquisition du verrou..." -ForegroundColor Cyan
 $lock = Open-VaultLock
+Write-Host "[$(Get-Date -Format HH:mm:ss)] Verrou acquis." -ForegroundColor Cyan
 $inputLock = $masterLock = $pool = $null
 $run = Join-Path (Join-Path $QVault 'Runs') $runId
 try {
@@ -130,9 +134,18 @@ try {
     $checkpointLog = Join-Path $run 'Checkpoint.csv'
     $helper = Join-Path $PSScriptRoot 'Quarantine.Common.ps1'
     $pool = [RunspaceFactory]::CreateRunspacePool(1,$Threads)
+    Write-Host "[$(Get-Date -Format HH:mm:ss)] Ouverture du pool de runspaces..." -ForegroundColor Cyan
     $pool.Open()
+    Write-Host "[$(Get-Date -Format HH:mm:ss)] Pool ouvert. Journaux : $run" -ForegroundColor Cyan
     $batch = [Collections.Generic.List[object]]::new()
     $stats = @{ Examined=0L; Queued=0L; Prepared=0L; Removed=0L; Errors=0L; Skipped=0L; Stop=$false }
+    $progressActivity = "Quarantaine ($Mode, $Threads threads)"
+
+    # Duree totale, y compris au-dela de 24 heures.
+    function Get-SessionDuration {
+        $elapsed = $sessionClock.Elapsed
+        '{0:00}:{1:00}:{2:00}' -f [Math]::Floor($elapsed.TotalHours), $elapsed.Minutes, $elapsed.Seconds
+    }
 
     function Invoke-Workers($Phase, $Items) {
         if (-not @($Items).Count) { return }
@@ -163,7 +176,7 @@ try {
                 $pending = @($jobs | Where-Object { -not $_.Handle.IsCompleted })
                 if ($pending.Count) { [void]$pending[0].Handle.AsyncWaitHandle.WaitOne(500) }
                 if ($clock.Elapsed.TotalSeconds - $lastUpdate -ge $ProgressInterval) {
-                    Write-Progress -Activity "Quarantaine ($Mode)" -Status "${Phase} : $($jobs.Count-$pending.Count)/$($jobs.Count) workers termines ; $($stats.Removed) retires, $($stats.Errors) erreurs (lots precedents)"
+                    Write-Progress -Activity $progressActivity -Status "${Phase} : $($jobs.Count-$pending.Count)/$($jobs.Count) workers termines" -CurrentOperation "Retires : $($stats.Removed) | Erreurs : $($stats.Errors) | Duree : $(Get-SessionDuration)"
                     $lastUpdate = $clock.Elapsed.TotalSeconds
                 }
             }
@@ -178,15 +191,19 @@ try {
 
     function Invoke-Batch {
         if ($batch.Count -eq 0 -or $stats.Stop) { return }
+        Write-Progress -Activity $progressActivity -Status "Verification du lot : $($batch.Count) candidats" -CurrentOperation "Duree : $(Get-SessionDuration)"
+        Write-Host "[$(Get-Date -Format HH:mm:ss)] Lot de $($batch.Count) candidats : verification avant copie." -ForegroundColor Cyan
         Assert-Reports
         if ($realMove -and -not $AllowOnline -and @(Get-Service -Name 'WAS','W3SVC' | Where-Object Status -ne 'Stopped').Count) { throw 'IIS a redemarre : arret.' }
         $freeC = [IO.DriveInfo]::new('C:\').AvailableFreeSpace
-        if ($realMove -and $TargetFreeSpaceGB -gt 0 -and $freeC -ge ($TargetFreeSpaceGB * 1GB)) { $stats.Stop=$true; return }
+        if ($realMove -and $TargetFreeSpaceGB -gt 0 -and $freeC -ge ($TargetFreeSpaceGB * 1GB)) { Write-Host "Objectif espace libre C: atteint." -ForegroundColor Cyan; $stats.Stop=$true; return }
         # Reserve conservatrice pour allocation NTFS, journaux et fichiers temporaires.
         $budget = 0L
         foreach ($r in $batch) { $budget += [long]([Math]::Ceiling([long]$r.Length / 65536.0)*65536 + 65536) }
         if ([IO.DriveInfo]::new('D:\').AvailableFreeSpace -lt ($MinFreeSpaceDGB * 1GB + $budget)) { throw 'Espace D: insuffisant pour le prochain lot.' }
 
+        Write-Progress -Activity $progressActivity -Status "Copie du lot : $($batch.Count) candidats" -CurrentOperation "Duree : $(Get-SessionDuration)"
+        Write-Host "[$(Get-Date -Format HH:mm:ss)] Copie du lot..." -ForegroundColor Cyan
         $copied = @(Invoke-Workers 'Copy' $batch.ToArray())
         if ($copied.Count -ne $batch.Count) { throw 'Nombre de resultats de copie incorrect : aucune suppression pour ce lot.' }
         $ok = @($copied | Where-Object Status -eq 'PREPARED')
@@ -200,6 +217,8 @@ try {
         if ($realMove -and $ok.Count -and -not $stats.Stop) {
             Assert-Reports
             if (-not $AllowOnline -and @(Get-Service -Name 'WAS','W3SVC' | Where-Object Status -ne 'Stopped').Count) { throw 'IIS a redemarre : arret avant suppression.' }
+            Write-Progress -Activity $progressActivity -Status "Suppression du lot prepare : $($ok.Count) fichiers" -CurrentOperation "Duree : $(Get-SessionDuration)"
+            Write-Host "[$(Get-Date -Format HH:mm:ss)] Suppression du lot prepare..." -ForegroundColor Cyan
             $removed = @(Invoke-Workers 'Remove' $ok)
             if ($removed.Count -ne $ok.Count) { throw 'Resultats incomplets : consulter Quarantine_Prepared.csv avant reprise.' }
             $success = @($removed | Where-Object Status -eq 'REMOVED')
@@ -220,7 +239,7 @@ try {
         $freeD = [IO.DriveInfo]::new('D:\').AvailableFreeSpace
         $gain = [Math]::Round(($freeC-$startFree)/1GB,2)
         $msg = "Copies=$($stats.Prepared) | Retires=$($stats.Removed) | Erreurs=$($stats.Errors) | $rate fichiers/s | Gain net C: $gain Gio | D: $([Math]::Round($freeD/1GB,2)) Gio"
-        Write-Progress -Activity "Quarantaine ($Mode, $Threads threads)" -Status $msg
+        Write-Progress -Activity $progressActivity -Status $msg -CurrentOperation "Duree : $(Get-SessionDuration)"
         Write-Host $msg
         if (($MaxErrors -gt 0 -and $stats.Errors -ge $MaxErrors) -or ($realMove -and $TargetFreeSpaceGB -gt 0 -and $freeC -ge ($TargetFreeSpaceGB*1GB))) { $stats.Stop=$true }
     }
@@ -257,10 +276,26 @@ try {
         })
     }
 
+    # Suivi du scan, meme si aucun candidat n'est encore eligible.
+    $scanClock = [Diagnostics.Stopwatch]::StartNew()
+    function Write-ScanProgress {
+        $duration = Get-SessionDuration
+        $status = "Examines : $($stats.Examined) | Ignores : $($stats.Skipped) | Lot : $($batch.Count)/$BatchSize"
+        $operation = "Candidats : $($stats.Queued) | Retires : $($stats.Removed) | Erreurs : $($stats.Errors) | Duree : $duration"
+        Write-Progress -Activity $progressActivity -Status "Enumeration - $status" -CurrentOperation $operation
+        Write-Host "[$(Get-Date -Format HH:mm:ss)] Scan | $status | $operation" -ForegroundColor Cyan
+        $scanClock.Restart()
+    }
+
+    Write-Host "[$(Get-Date -Format HH:mm:ss)] Debut enumeration : $inputPath" -ForegroundColor Cyan
+    Write-ScanProgress
     try {
         Get-Candidates | ForEach-Object {
             if ($skippedRows.Count -ge 4096) { Flush-Skipped }
             $r = $_
+            if ($scanClock.Elapsed.TotalSeconds -ge $ProgressInterval) {
+                Write-ScanProgress
+            }
             $stats.Examined++
             if ($r.ComputerName -ne $env:COMPUTERNAME) { throw 'Ligne issue d un autre serveur.' }
             if ($Mode -eq 'Retry' -and $r.Status -ne 'ERROR') { throw 'Ligne Retry non valide.' }
