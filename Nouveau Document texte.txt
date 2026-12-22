@@ -7,19 +7,29 @@
     Les rapports contiennent des journaux potentiellement sensibles.
     Windows PowerShell 5.1 64 bits, lance en administrateur, recommande.
 #>
-[CmdletBinding()]
-param(
-    [Parameter(Mandatory=$true)][ValidateNotNullOrEmpty()][string]$AppPool,
-    [ValidateRange(1,3650)][int]$Days = 90,
-    [ValidateRange(1,120)][int]$CorrelationMinutes = 10,
-    [string]$OutputDirectory = (Join-Path $env:TEMP ('IIS-Audit-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + $PID)),
-    [string[]]$AdditionalEvtxDirectory = @(),
-    [string[]]$AdditionalHistoryDirectory = @(),
-    [switch]$SkipArchives
-)
 $ErrorActionPreference = 'Stop'
 if ($env:OS -ne 'Windows_NT') { throw 'Ce script doit etre execute sous Windows.' }
 if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) { throw 'Utiliser Windows PowerShell 64 bits.' }
+
+# Configuration de l'audit (aucun argument necessaire).
+$Days = 90
+$CorrelationMinutes = 10
+$OutputDirectory = Join-Path $env:TEMP ('IIS-Audit-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + $PID)
+$AdditionalEvtxDirectory = @()
+$AdditionalHistoryDirectory = @()
+$SkipArchives = $false
+
+# Saisie interactive du nom du pool. Un pool supprime peut aussi etre recherche.
+do {
+    $AppPool = (Read-Host "Saisir le nom exact de l'AppPool IIS a auditer").Trim()
+    if ([string]::IsNullOrWhiteSpace($AppPool)) {
+        Write-Warning "Le nom de l'AppPool ne peut pas etre vide."
+    }
+} while ([string]::IsNullOrWhiteSpace($AppPool))
+
+Write-Host "Audit de l'AppPool '$AppPool' sur les $Days derniers jours."
+Write-Host "Dossier des rapports : $OutputDirectory"
+
 $end = Get-Date
 $start = $end.AddDays(-$Days)
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
