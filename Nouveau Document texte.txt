@@ -47,3 +47,317 @@ function Resolve-Sid([string]$Sid) {
     }
     return $sidCache[$Sid]
 }
+function Get-Field($Fields,[string[]]$Names) {
+    foreach ($name in $Names) { if ($Fields.ContainsKey($name) -and $Fields[$name] -ne '-' -and -not [string]::IsNullOrWhiteSpace([string]$Fields[$name])) { return [string]$Fields[$name] } }
+    return ''
+}
+function Get-Account($Fields,[string]$Prefix) {
+    $n = Get-Field $Fields @($Prefix + 'UserName'); $d = Get-Field $Fields @($Prefix + 'DomainName')
+    if ($n) { if ($d) { return "$d\$n" }; return $n }
+    return (Resolve-Sid (Get-Field $Fields @($Prefix + 'UserSid')))
+}
+function Get-EventData($Event) {
+    [xml]$xml = $Event.ToXml()
+    $f = @{}
+    $i = 0
+    foreach ($node in $xml.SelectNodes("//*[local-name()='EventData']/*[local-name()='Data']")) {
+        $name = $node.GetAttribute('Name'); if (-not $name) { $name = "Data$i" }
+        $f[$name] = $node.InnerText; $i++
+    }
+    foreach ($node in $xml.SelectNodes("//*[local-name()='UserData']//*[not(*)]")) { $f[$node.LocalName] = $node.InnerText }
+    [pscustomobject]@{ Xml=$xml; Fields=$f }
+}
+function Add-Event($Event,[string]$Source,[string]$Kind) {
+    $data = Get-EventData $Event; $f = $data.Fields
+    $provider = [string]$Event.ProviderName; $id = [int]$Event.Id
+    $message = ''; try { $message = [string]$Event.Message } catch { }
+    $text = $message + "`n" + ($f.Values -join "`n")
+    $target = $text -match $poolRx
+    $action = $text -match $actionRx
+    $category = ''; $strength = 'Contexte'; $actor = ''; $actorType = ''; $logon = ''; $process = ''; $command = ''; $sid = ''
+    if ($Event.UserId) { $sid = $Event.UserId.Value }
+    switch ($Kind) {
+        'IIS' {
+            if (-not $target -and $text -notmatch '(?i)applicationPoolDefaults|applicationPools\s*$') { return }
+            $category = 'Evenement IIS / configuration'; $strength = 'Indice cible'
+            $actor = Get-Field $f @('UserName','User','ClientUserName'); if ($actor) { $actorType = 'Compte donnees IIS (role a verifier)' }
+            if ($target -and $id -eq 29) { $category = 'Modification IIS journalisee'; $strength = 'Modification observee' }
+        }
+        'System' {
+            if ($provider -match '(?i)(?:^|-)WAS$|IIS|W3SVC|WMSVC') {
+                if (-not $target -and $text -notmatch $serviceRx) { return }
+                $category = 'IIS / WAS'; if ($target) { $strength = 'Evenement cible' }
+                if ($target -and $provider -match '(?i)(?:^|-)WAS$') {
+                    switch ($id) {
+                        5002 { $category = 'Desactivation automatique Rapid-Fail'; $strength = 'Cause automatique observee' }
+                        5057 { $category = 'Pool desactive / identite a verifier'; $strength = 'Desactivation observee' }
+                        5059 { $category = 'Pool desactive / echec de demarrage'; $strength = 'Desactivation observee' }
+                        5021 { $category = 'Identite de pool invalide' }
+                        5009 { $category = 'Fin inattendue worker process' }
+                        5011 { $category = 'Communication fatale worker process' }
+                        5186 { $category = 'Arret worker pour inactivite (pas necessairement du pool)' }
+                    }
+                }
+            } elseif ($provider -match 'Service Control Manager') {
+                if ($text -notmatch $serviceRx) { return }; $category = 'Service IIS / WAS'
+            } elseif ($id -eq 104 -and $provider -match 'Eventlog') { $category = 'Effacement de journal' }
+            elseif (($provider -match 'User32' -and $id -eq 1074) -or ($provider -match 'Kernel-Power' -and $id -eq 41) -or ($provider -match 'EventLog' -and $id -in @(6005,6006,6008)) -or ($provider -match 'Kernel-General' -and $id -in @(12,13))) { $category = 'Demarrage / arret serveur' }
+            else { return }
+        }
+        'Application' {
+            if (-not $target -and $text -notmatch '(?i)\bw3wp\.exe\b|\bWAS\b|\bW3SVC\b|IIS AspNetCore Module') { return }
+            $category = 'Application / crash / runtime'; if ($target) { $strength = 'Evenement cible' }
+        }
+        'Security' {
+            if ($id -eq 4688) {
+                $process = Get-Field $f @('NewProcessName'); $command = Get-Field $f @('CommandLine')
+                if (-not $target -and -not $action -and $process -notmatch $toolRx) { return }
+                $actor = Get-Account $f 'Subject'; $actorType = 'Createur du processus'; $logon = Get-Field $f @('SubjectLogonId')
+                $targetActor = Get-Account $f 'Target'; if ($targetActor -and $targetActor -notmatch '^S-1-0-0$') { $actorType += '; compte cible: ' + $targetActor }
+                $category = 'Creation processus'; if ($target -and $action) { $strength = 'Commande cible - execution/reussite non prouvee' }
+            } elseif ($id -in @(4656,4663,4657,4660,4670)) {
+                if ($text -notmatch '(?i)applicationHost\.config|administration\.config|redirection\.config|\\inetsrv\\|\\Services\\(?:WAS|W3SVC)\b' -and -not $target) { return }
+                $actor = Get-Account $f 'Subject'; $actorType = 'Sujet audit objet'; $logon = Get-Field $f @('SubjectLogonId'); $process = Get-Field $f @('ProcessName'); $category = 'Audit acces fichier / registre IIS'
+            } elseif ($id -in @(1100,1102,1104,1105,1108,4719)) { $category = 'Journalisation / politique audit'; $actor = Get-Account $f 'Subject'; $actorType = 'Sujet audit'; $logon = Get-Field $f @('SubjectLogonId') }
+            elseif ($id -in @(4697,4698,4699,4700,4701,4702)) { if (-not $target -and -not $action -and $text -notmatch $toolRx -and $text -notmatch $serviceRx) { return }; $category = 'Service / tache planifiee'; $actor = Get-Account $f 'Subject'; $actorType = 'Sujet audit'; $logon = Get-Field $f @('SubjectLogonId') }
+            else { return }
+        }
+        'PowerShell' {
+            if (-not $target -and -not $action) { return }
+            $category = 'PowerShell / commande ou script'; $command = Get-Field $f @('ScriptBlockText','Payload','HostApplication')
+            if ($target -and $action) { $strength = 'Script cible - action effective non prouvee' }
+            if ($text -match '(?i)Audit-IISAppPool\.ps1' -or $text -match 'CorrelationMinutes.*AdditionalEvtxDirectory') { $category = 'PowerShell / audit potentiellement lui-meme'; $strength = 'Contexte' }
+        }
+        'Sysmon' {
+            $process = Get-Field $f @('Image'); $command = Get-Field $f @('CommandLine'); $actor = Get-Field $f @('User'); $actorType = 'Compte processus Sysmon'; $logon = Get-Field $f @('LogonId')
+            if ($id -eq 1) { if (-not $target -and -not $action -and $process -notmatch $toolRx) { return }; $category = 'Sysmon / creation processus'; if ($target -and $action) { $strength = 'Commande cible - execution/reussite non prouvee' } }
+            elseif ($id -in @(11,12,13,14,23,26)) { if ($text -notmatch '(?i)applicationHost\.config|administration\.config|redirection\.config|\\Services\\(?:WAS|W3SVC)\b' -and -not $target) { return }; $category = 'Sysmon / fichier ou registre IIS' }
+            elseif ($id -eq 5 -and ($process -match '(?i)w3wp\.exe$')) { $category = 'Sysmon / fin worker process' }
+            else { return }
+        }
+        'Context' {
+            if (-not $target -and -not $action -and $text -notmatch $toolRx -and $text -notmatch $serviceRx) { return }
+            $category = 'Tache / WinRM / WMI / deploiement'; if ($target) { $strength = 'Indice cible' }
+            $actor = Get-Field $f @('UserContext','User','UserName'); $actorType = 'Compte dans donnees evenement'
+        }
+    }
+    if (-not $category) { return }
+    if (-not $actor -and $sid) { $actor = Resolve-Sid $sid; $actorType = 'Compte en-tete evenement (pas toujours initiateur)' }
+    if (-not $process) { $process = Get-Field $f @('ProcessName','Image','ClientProcessId','ProcessID') }
+    $key = '{0}|{1}|{2}|{3}|{4}|{5}' -f $Event.MachineName,$Event.LogName,$provider,$id,$Event.RecordId,$Event.TimeCreated.Ticks
+    if ($seen.ContainsKey($key)) { return }; $seen[$key] = $true
+    if ($logon -and $logon -notin @('0x0','0x3e7','0x3e4','0x3e5','0')) { $logonKeys[$logon.ToLowerInvariant()] = $true }
+    $rows.Add([pscustomobject][ordered]@{
+        Date=$Event.TimeCreated; DateUTC=$Event.TimeCreated.ToUniversalTime().ToString('o'); Serveur=$Event.MachineName; Journal=$Event.LogName; Source=$Source; Provider=$provider; EventID=$id; RecordID=$Event.RecordId; Cible=$target; NiveauPreuve=$strength; Categorie=$category; Compte=$actor; RoleCompte=$actorType; SID=$sid; LogonID=$logon; PID=$Event.ProcessId; Processus=$process; Commande=$command; Message=$message; Donnees=($f | ConvertTo-Json -Compress -Depth 4); XML=$data.Xml.OuterXml
+    })
+}
+function Read-Events([string]$Name,[string]$Kind,[int[]]$Ids,[bool]$Archive=$false,[string]$Mode='Main') {
+    Write-Host "Analyse : $Name ($Mode)"
+    $enabled = ''; $count = ''; $oldest = $null; $newest = $null; $status = 'OK'; $detail = ''; $scanned = 0; $failed = 0; $before = $rows.Count
+    $selector = if ($Archive) { @{Path=$Name} } else { @{LogName=$Name} }
+    try {
+        if (-not $Archive) { $meta = Get-WinEvent -ListLog $Name -ErrorAction Stop; $enabled=$meta.IsEnabled; $count=$meta.RecordCount }
+        foreach ($direction in @('Oldest','Newest')) {
+            try {
+                $argsRead = @{FilterHashtable=$selector;MaxEvents=1;ErrorAction='Stop'}; if ($direction -eq 'Oldest') { $argsRead.Oldest=$true }
+                $one = Get-WinEvent @argsRead
+                if ($direction -eq 'Oldest') { $oldest=$one.TimeCreated } else { $newest=$one.TimeCreated }; $one.Dispose()
+            } catch { if ($_.FullyQualifiedErrorId -notmatch '^NoMatchingEventsFound') { $detail += " Bornes $direction : $($_.Exception.Message);" } }
+        }
+        $filter = $selector.Clone(); $filter.StartTime=$start; $filter.EndTime=$end; if ($Ids.Count -gt 0) { $filter.Id=$Ids }
+        Get-WinEvent -FilterHashtable $filter -ErrorAction Stop | ForEach-Object {
+            $ev = $_; $scanned++
+            try {
+                if ($Mode -eq 'Logons') {
+                    $d = Get-EventData $ev; $f = $d.Fields; $lid = Get-Field $f @('TargetLogonId')
+                    if ($lid -and $logonKeys.ContainsKey($lid.ToLowerInvariant())) {
+                        $key = '{0}|{1}|{2}|{3}|{4}|{5}' -f $ev.MachineName,$ev.LogName,$ev.ProviderName,$ev.Id,$ev.RecordId,$ev.TimeCreated.Ticks
+                        if (-not $seen.ContainsKey($key)) {
+                            $seen[$key]=$true
+                            $rows.Add([pscustomobject][ordered]@{Date=$ev.TimeCreated;DateUTC=$ev.TimeCreated.ToUniversalTime().ToString('o');Serveur=$ev.MachineName;Journal=$ev.LogName;Source=$Name;Provider=$ev.ProviderName;EventID=$ev.Id;RecordID=$ev.RecordId;Cible=$false;NiveauPreuve='Session candidate - verifier serveur et redemarrage';Categorie='Ouverture session associee LogonID';Compte=(Get-Account $f 'Target');RoleCompte='Compte de session';SID=(Get-Field $f @('TargetUserSid'));LogonID=$lid;PID=$ev.ProcessId;Processus=(Get-Field $f @('ProcessName'));Commande='';Message='';Donnees=($f | ConvertTo-Json -Compress -Depth 4);XML=$d.Xml.OuterXml})
+                        }
+                    }
+                } else { Add-Event $ev $Name $Kind }
+            } catch { $failed++; if ($failed -le 3) { $detail += " Record $($ev.RecordId): $($_.Exception.Message);" } }
+            finally { $ev.Dispose() }
+            if ($scanned % 50000 -eq 0) { Write-Host "  $scanned evenements parcourus" }
+        }
+    } catch {
+        if ($_.FullyQualifiedErrorId -match '^NoMatchingEventsFound') { $status='Aucun evenement correspondant' }
+        else { $status='Erreur / lecture partielle ou impossible'; $detail += $_.Exception.Message }
+    }
+    if ($failed) { $status += " / $failed erreurs de traitement" }
+    $coverage.Add([pscustomobject][ordered]@{Source=$Name;Mode=$Mode;Actif=$enabled;NombreTotal=$count;PlusAncien=$oldest;PlusRecent=$newest;DebutDemande=$start;FinDemandee=$end;EvenementsLus=$scanned;Retenus=$rows.Count-$before;Statut=$status;Detail=$detail;DebutCouvertEnApparence=($null -ne $oldest -and $oldest -le $start)})
+}
+$spec = @(
+    @{Name='System';Kind='System';Ids=@()},
+    @{Name='Application';Kind='Application';Ids=@()},
+    @{Name='Security';Kind='Security';Ids=@(1100,1102,1104,1105,1108,4656,4657,4660,4663,4670,4688,4697,4698,4699,4700,4701,4702,4719)},
+    @{Name='Microsoft-IIS-Configuration/Operational';Kind='IIS';Ids=@()},
+    @{Name='Microsoft-IIS-Configuration/Administrative';Kind='IIS';Ids=@()},
+    @{Name='Microsoft-Windows-IIS-Configuration/Operational';Kind='IIS';Ids=@()},
+    @{Name='Microsoft-Windows-IIS-Configuration/Administrative';Kind='IIS';Ids=@()},
+    @{Name='Microsoft-Windows-PowerShell/Operational';Kind='PowerShell';Ids=@(4100,4103,4104,4105,4106)},
+    @{Name='PowerShellCore/Operational';Kind='PowerShell';Ids=@(4100,4103,4104,4105,4106)},
+    @{Name='Windows PowerShell';Kind='PowerShell';Ids=@()},
+    @{Name='Microsoft-Windows-Sysmon/Operational';Kind='Sysmon';Ids=@(1,5,11,12,13,14,23,26)},
+    @{Name='Microsoft-Windows-TaskScheduler/Operational';Kind='Context';Ids=@()},
+    @{Name='Microsoft-Windows-WinRM/Operational';Kind='Context';Ids=@()},
+    @{Name='Microsoft-Windows-WMI-Activity/Operational';Kind='Context';Ids=@()},
+    @{Name='Microsoft-Windows-WebDeploy/Operational';Kind='Context';Ids=@()}
+)
+try {
+    $extra = @(Get-WinEvent -ListLog @('*IIS*','*WAS*','*W3SVC*','*WMSVC*','*WebDeploy*') -ErrorAction SilentlyContinue)
+    foreach ($channel in $extra) { if ($channel.LogName -notin @($spec | ForEach-Object { $_.Name }) -and $channel.LogType -notin @('Analytical','Debug')) { $spec += @{Name=$channel.LogName;Kind='IIS';Ids=@()} } }
+} catch { Note "Decouverte journaux IIS : $($_.Exception.Message)" }
+foreach ($s in $spec) { Read-Events $s.Name $s.Kind $s.Ids }
+$archiveSources = New-Object 'System.Collections.Generic.List[object]'
+if (-not $SkipArchives) {
+    $directories = @((Join-Path $env:SystemRoot 'System32\winevt\Logs')) + $AdditionalEvtxDirectory
+    foreach ($s in $spec) { try { $m = Get-WinEvent -ListLog $s.Name -ErrorAction Stop; if ($m.LogFilePath) { $directories += Split-Path -Parent ([Environment]::ExpandEnvironmentVariables($m.LogFilePath)) } } catch {} }
+    foreach ($dir in ($directories | Where-Object { $_ } | Sort-Object -Unique)) {
+        try {
+            $files = @(Get-ChildItem -LiteralPath $dir -Filter '*.evtx' -File -ErrorAction Stop)
+            foreach ($file in $files) {
+                if ($file.Name -notlike 'Archive-*' -and $dir -notin $AdditionalEvtxDirectory) { continue }
+                $matched = $null
+                foreach ($s in $spec) { $encoded = $s.Name.Replace('/','%4'); if ($file.BaseName -match ('^(?:Archive-)?' + [regex]::Escape($encoded) + '(?:-|$)')) { $matched=$s; break } }
+                if (-not $matched) { try { $sample = Get-WinEvent -Path $file.FullName -MaxEvents 1 -ErrorAction Stop; $matched = $spec | Where-Object { $_.Name -eq $sample.LogName } | Select-Object -First 1; $sample.Dispose() } catch {} }
+                if ($matched) { $archiveSources.Add([pscustomobject]@{Path=$file.FullName;Spec=$matched}); Read-Events $file.FullName $matched.Kind $matched.Ids $true }
+                else { Note "Archive non classee : $($file.FullName)" }
+            }
+        } catch { Note "Archives $dir : $($_.Exception.Message)" }
+    }
+} else { Note 'Archives EVTX ignorees sur demande.' }
+if ($logonKeys.Count -gt 0) {
+    Read-Events 'Security' 'Security' @(4624) $false 'Logons'
+    foreach ($a in $archiveSources) { if ($a.Spec.Kind -eq 'Security') { Read-Events $a.Path 'Security' @(4624) $true 'Logons' } }
+}
+# Current configuration and retained snapshots; never copy passwords or complete config files.
+function Read-Config([string]$Path,[datetime]$When,[string]$Type) {
+    $x = New-Object System.Xml.XmlDocument; $x.XmlResolver=$null; $x.Load($Path)
+    $root = $x.SelectSingleNode('/configuration/system.applicationHost/applicationPools')
+    if (-not $root) { throw 'Section applicationPools absente ou externalisee.' }
+    $pool = $null; foreach ($p in $root.SelectNodes('add')) { if ($p.GetAttribute('name') -eq $AppPool) { $pool=$p; break } }
+    $defaults = $root.SelectSingleNode('applicationPoolDefaults')
+    $props = [ordered]@{Date=$When;Type=$Type;Fichier=$Path;Existe=($null -ne $pool)}
+    foreach ($setting in @('autoStart','startMode','processModel/identityType','processModel/userName','processModel/idleTimeout','processModel/pingingEnabled','processModel/startupTimeLimit','processModel/shutdownTimeLimit','failure/rapidFailProtection','failure/rapidFailProtectionInterval','failure/rapidFailProtectionMaxCrashes','recycling/disallowOverlappingRotation','recycling/periodicRestart/time')) {
+        $pieces=$setting.Split('/'); $attr=$pieces[-1]; $child=$null
+        if ($pieces.Count -gt 1) { $child=($pieces[0..($pieces.Count-2)] -join '/') }
+        $value='(non specifie / valeur schema IIS)'
+        foreach ($base in @($pool,$defaults)) {
+            if ($null -eq $base) { continue }; $node=$base; if ($child) { $node=$base.SelectSingleNode($child) }
+            if ($node -and $node.HasAttribute($attr)) { $value=$node.GetAttribute($attr); break }
+        }
+        if (-not $pool) { $value='(pool absent)' }; $props[$setting]=$value
+    }
+    $snapshots.Add([pscustomobject]$props)
+    return $x
+}
+$configPath = Join-Path $env:SystemRoot 'System32\inetsrv\config\applicationHost.config'
+$historyDirs = @((Join-Path ($env:SystemDrive + '\') 'inetpub\history')) + $AdditionalHistoryDirectory
+try {
+    $redirection = Join-Path (Split-Path $configPath -Parent) 'redirection.config'
+    if (Test-Path -LiteralPath $redirection) {
+        $rx = New-Object System.Xml.XmlDocument; $rx.XmlResolver=$null; $rx.Load($redirection)
+        $r=$rx.SelectSingleNode('/configuration/configurationRedirection')
+        if ($r -and $r.GetAttribute('enabled') -eq 'true') { $configPath=Join-Path ([Environment]::ExpandEnvironmentVariables($r.GetAttribute('path'))) 'applicationHost.config'; Note 'Configuration IIS partagee : les changements peuvent provenir d un autre serveur.' }
+    }
+    $cfg = Read-Config $configPath (Get-Date) 'Actuel'
+    $h = $cfg.SelectSingleNode('/configuration/system.applicationHost/configHistory')
+    if ($h) { if ($h.GetAttribute('path')) { $historyDirs += [Environment]::ExpandEnvironmentVariables($h.GetAttribute('path')) }; Note ('Configuration historique IIS actuelle : enabled={0}; maxHistories={1}; period={2}' -f $h.GetAttribute('enabled'),$h.GetAttribute('maxHistories'),$h.GetAttribute('period')) }
+} catch { Note "Configuration actuelle : $($_.Exception.Message)" }
+foreach ($dir in ($historyDirs | Where-Object { $_ } | Sort-Object -Unique)) {
+    try {
+        $files = @(Get-ChildItem -LiteralPath $dir -Filter 'applicationHost.config' -File -Recurse -ErrorAction Stop | Sort-Object LastWriteTime)
+        $prior = $files | Where-Object LastWriteTime -lt $start | Select-Object -Last 1
+        $chosen = @($files | Where-Object { $_.LastWriteTime -ge $start -and $_.LastWriteTime -le $end })
+        if ($prior) { $chosen = @($prior) + $chosen }
+        foreach ($file in $chosen) { try { $null = Read-Config $file.FullName $file.LastWriteTime 'Historique' } catch { Note "Snapshot $($file.FullName) : $($_.Exception.Message)" } }
+        $coverage.Add([pscustomobject]@{Source=$dir;Mode='Historique IIS';Actif='';NombreTotal=$files.Count;PlusAncien=if($files.Count){$files[0].LastWriteTime};PlusRecent=if($files.Count){$files[-1].LastWriteTime};DebutDemande=$start;FinDemandee=$end;EvenementsLus=$chosen.Count;Retenus='';Statut='Snapshots; date de fichier, pas date certaine de modification';Detail='';DebutCouvertEnApparence=($null -ne $prior)})
+    } catch { Note "Historique $dir : $($_.Exception.Message)" }
+}
+$state = 'Inconnu'
+try {
+    $appcmd = Join-Path $env:SystemRoot 'System32\inetsrv\appcmd.exe'
+    if (-not (Test-Path -LiteralPath $appcmd)) { throw 'appcmd.exe absent' }
+    $state = (& $appcmd list apppool "$AppPool" /text:state 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or -not $state) { throw "Etat non obtenu : $state" }
+} catch { Note "Etat courant : $($_.Exception.Message)" }
+# Current audit configuration is informational only; it does not prove past settings.
+try {
+    & (Join-Path $env:SystemRoot 'System32\auditpol.exe') /get /category:* 2>&1 | Out-File -LiteralPath (Join-Path $out '06-PolitiqueAuditActuelle.txt') -Encoding utf8
+    if ($LASTEXITCODE -ne 0) { Note 'auditpol : lecture de la politique en echec.' }
+} catch { Note "auditpol : $($_.Exception.Message)" }
+$policy = foreach ($path in @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\Audit','HKLM:\SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging','HKLM:\SOFTWARE\Policies\Microsoft\Windows\PowerShell\ModuleLogging','HKLM:\SOFTWARE\Policies\Microsoft\PowerShellCore\ScriptBlockLogging','HKLM:\SOFTWARE\Policies\Microsoft\PowerShellCore\ModuleLogging')) {
+    try {
+        $p = Get-ItemProperty -LiteralPath $path -ErrorAction Stop
+        [pscustomobject]@{Path=$path;Etat='Present';Valeurs=(($p.PSObject.Properties | Where-Object Name -notlike 'PS*' | ForEach-Object { '{0}={1}' -f $_.Name,$_.Value }) -join '; ')}
+    } catch { [pscustomobject]@{Path=$path;Etat='Absent ou inaccessible';Valeurs=$_.Exception.Message} }
+}
+$policy | Format-List | Out-File -LiteralPath (Join-Path $out '07-PolitiquesJournalisation.txt') -Encoding utf8
+$all = @($rows | Sort-Object Date,Journal,RecordID)
+$changes = New-Object 'System.Collections.Generic.List[object]'
+$orderedSnapshots = @($snapshots | Sort-Object Date)
+for ($i=1; $i -lt $orderedSnapshots.Count; $i++) {
+    $a=$orderedSnapshots[$i-1]; $b=$orderedSnapshots[$i]
+    foreach ($p in $b.PSObject.Properties) {
+        if ($p.Name -in @('Date','Type','Fichier')) { continue }
+        $old=$a.PSObject.Properties[$p.Name].Value
+        if ([string]$old -cne [string]$p.Value) {
+            $changes.Add([pscustomobject]@{Entre=$a.Date;Et=$b.Date;Parametre=$p.Name;Avant=$old;Apres=$p.Value;AncienFichier=$a.Fichier;NouveauFichier=$b.Fichier;Note='Difference de snapshots; ni heure exacte ni auteur prouves'})
+        }
+    }
+}
+# Correlation near strong target events. All candidates remain in the full timeline.
+$anchors = @($all | Where-Object { $_.Cible -and ($_.Categorie -in @('Modification IIS journalisee','Desactivation automatique Rapid-Fail','Pool desactive / identite a verifier','Pool desactive / echec de demarrage','Identite de pool invalide','Fin inattendue worker process','Communication fatale worker process') -or $_.NiveauPreuve -like 'Commande cible*' -or $_.NiveauPreuve -like 'Script cible*') })
+$corr = New-Object 'System.Collections.Generic.List[object]'
+$left=0; $right=0
+foreach ($anchor in $anchors) {
+    $low=$anchor.Date.AddMinutes(-$CorrelationMinutes); $high=$anchor.Date.AddMinutes($CorrelationMinutes)
+    while ($left -lt $all.Count -and $all[$left].Date -lt $low) { $left++ }
+    if ($right -lt $left) { $right=$left }
+    while ($right -lt $all.Count -and $all[$right].Date -le $high) { $right++ }
+    $candidates = @(for ($j=$left; $j -lt $right; $j++) {
+        $r=$all[$j]; if ([object]::ReferenceEquals($r,$anchor) -or $r.Serveur -ne $anchor.Serveur) { continue }
+        if ($r.Cible -or $r.Compte -or $r.Categorie -match 'Service IIS|Demarrage / arret|Effacement|crash') {
+            [pscustomobject]@{DateAncre=$anchor.Date;Ancre=$anchor.Categorie;AncreJournal=$anchor.Journal;AncreRecord=$anchor.RecordID;DateIndice=$r.Date;EcartSecondes=[math]::Round(($r.Date-$anchor.Date).TotalSeconds,1);Indice=$r.Categorie;Compte=$r.Compte;RoleCompte=$r.RoleCompte;Journal=$r.Journal;RecordID=$r.RecordID;Commande=$r.Commande;Note='Proximite temporelle uniquement; pas preuve de causalite'}
+        }
+    })
+    # Limit only the secondary correlation export to keep the report manageable.
+    foreach ($candidate in ($candidates | Sort-Object @{Expression={[math]::Abs($_.EcartSecondes)}} | Select-Object -First 50)) { $corr.Add($candidate) }
+}
+function Export-Table($Items,[string]$Name,[string[]]$Headers) {
+    $path=Join-Path $out $Name
+    if ($Items.Count -gt 0) { $Items | Export-Csv -LiteralPath $path -Delimiter ';' -NoTypeInformation -Encoding UTF8 }
+    else { ('"' + ($Headers -join '";"') + '"') | Set-Content -LiteralPath $path -Encoding UTF8 }
+}
+$eventHeaders=@('Date','DateUTC','Serveur','Journal','Source','Provider','EventID','RecordID','Cible','NiveauPreuve','Categorie','Compte','RoleCompte','SID','LogonID','PID','Processus','Commande','Message','Donnees','XML')
+Export-Table $all '01-Chronologie.csv' $eventHeaders
+Export-Table @($all | Where-Object Cible) '02-EvenementsCibles.csv' $eventHeaders
+Export-Table $coverage '03-CouvertureJournaux.csv' @('Source','Mode','Actif','NombreTotal','PlusAncien','PlusRecent','DebutDemande','FinDemandee','EvenementsLus','Retenus','Statut','Detail','DebutCouvertEnApparence')
+Export-Table $orderedSnapshots '04-ConfigurationIIS.csv' @('Date','Type','Fichier','Existe')
+Export-Table $changes '05-ModificationsConfiguration.csv' @('Entre','Et','Parametre','Avant','Apres','AncienFichier','NouveauFichier','Note')
+Export-Table $corr '08-Correlations.csv' @('DateAncre','Ancre','AncreJournal','AncreRecord','DateIndice','EcartSecondes','Indice','Compte','RoleCompte','Journal','RecordID','Commande','Note')
+$summary = @(
+    "AUDIT IIS - $AppPool", "Serveur : $env:COMPUTERNAME", "Periode : $start -> $end (heure locale)", "Etat actuel (appcmd) : $state", "Evenements retenus : $($all.Count)", "Evenements cibles : $(@($all | Where-Object Cible).Count)", "Rapid-Fail 5002 : $(@($all | Where-Object { $_.Cible -and $_.Categorie -eq 'Desactivation automatique Rapid-Fail' }).Count)", "Desactivations 5057/5059 : $(@($all | Where-Object { $_.Cible -and $_.Categorie -like 'Pool desactive*' }).Count)", "Modifications IIS 29 ciblees : $(@($all | Where-Object { $_.Cible -and $_.Categorie -eq 'Modification IIS journalisee' }).Count)", "Differences de configuration : $($changes.Count)", '',
+    'LIRE AVANT INTERPRETATION :',
+    '- Un compte dans un evenement est celui qui y est enregistre; il peut etre SYSTEM, un service ou un agent, et non une personne.',
+    '- Un evenement 29 prouve une modification journalisee, pas automatiquement un arret. Examiner Message, Donnees et XML.',
+    '- Une commande, un script, une creation de processus ou une session ne prouve pas que le pool a effectivement ete arrete.',
+    '- Un 5002 confirme une desactivation automatique par WAS, sans identifier la cause initiale des crashs.',
+    '- Un LogonID doit etre recoupe avec le serveur, la date et la session de demarrage; il peut etre reutilise apres redemarrage.',
+    '- Une couverture apparente de 90 jours ne garantit pas que chaque categorie audit etait active ni que les journaux sont complets.',
+    '- Les correlations sont limitees aux 50 indices les plus proches par ancre; la chronologie conserve tous les evenements retenus.',
+    '- Les sources externes (SIEM, EDR, orchestrateur, autres serveurs) ne sont pas interrogees automatiquement.',
+    '- Les journaux peuvent contenir des secrets; proteger le dossier et ouvrir les CSV comme texte (ne pas evaluer les formules).',
+    '', 'JOURNAUX A VERIFIER (couverture partielle, absents, desactives ou erreurs) :'
+)
+$summary += @($coverage | Where-Object { $_.Mode -ne 'Historique IIS' -and ($_.Statut -ne 'OK' -or $_.Actif -eq $false -or -not $_.DebutCouvertEnApparence) } | ForEach-Object { '{0} [{1}] : {2}; plus ancien={3}; actif={4}; {5}' -f $_.Source,$_.Mode,$_.Statut,$_.PlusAncien,$_.Actif,$_.Detail })
+$summary += @('','AUTRES LIMITES / INFORMATIONS :') + @($notes.ToArray())
+$summary += @('','EVENEMENTS CIBLES IMPORTANTS (les 100 derniers; liste complete dans 02) :')
+$summary += @($anchors | Sort-Object Date -Descending | Select-Object -First 100 | ForEach-Object { '{0:yyyy-MM-dd HH:mm:ss} | {1} | {2} | {3} | {4} | Record {5}' -f $_.Date,$_.Categorie,$_.NiveauPreuve,$_.Compte,$_.RoleCompte,$_.RecordID })
+$summary | Set-Content -LiteralPath (Join-Path $out '00-Synthese.txt') -Encoding UTF8
+Write-Host "`nAudit termine : $out" -ForegroundColor Green
+Write-Host "Etat actuel : $state ; evenements cibles : $(@($all | Where-Object Cible).Count)"
+Write-Host 'Lire 00-Synthese.txt, 02-EvenementsCibles.csv et 03-CouvertureJournaux.csv en premier.'
