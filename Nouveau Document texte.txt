@@ -1,20 +1,49 @@
-$AppPool = "NomDeTonAppPool"
-
-Get-WinEvent -FilterHashtable @{
-    LogName = 'Microsoft-IIS-Configuration/Operational'
-    StartTime = (Get-Date).AddDays(-7)
-} | Where-Object {
-    $_.Message -like "*$AppPool*"
-} | Select-Object TimeCreated, Id,
-    @{Name='Utilisateur';Expression={
-        if ($_.UserId) {
-            try {
-                $_.UserId.Translate(
-                    [System.Security.Principal.NTAccount]
-                ).Value
-            } catch {
-                $_.UserId.Value
-            }
-        }
-    }},
-    Message | Format-List
+#requires -Version 5.1
+<#
+.SYNOPSIS
+    Audit IIS en lecture seule (90 jours par defaut).
+.DESCRIPTION
+    Ne modifie ni IIS, ni les services, ni les politiques d'audit.
+    Les rapports contiennent des journaux potentiellement sensibles.
+    Windows PowerShell 5.1 64 bits, lance en administrateur, recommande.
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory=$true)][ValidateNotNullOrEmpty()][string]$AppPool,
+    [ValidateRange(1,3650)][int]$Days = 90,
+    [ValidateRange(1,120)][int]$CorrelationMinutes = 10,
+    [string]$OutputDirectory = (Join-Path $env:TEMP ('IIS-Audit-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + $PID)),
+    [string[]]$AdditionalEvtxDirectory = @(),
+    [string[]]$AdditionalHistoryDirectory = @(),
+    [switch]$SkipArchives
+)
+$ErrorActionPreference = 'Stop'
+if ($env:OS -ne 'Windows_NT') { throw 'Ce script doit etre execute sous Windows.' }
+if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) { throw 'Utiliser Windows PowerShell 64 bits.' }
+$end = Get-Date
+$start = $end.AddDays(-$Days)
+$principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { Write-Warning 'Session non elevee : certains journaux seront inaccessibles.' }
+$null = New-Item -ItemType Directory -Path $OutputDirectory -Force
+$out = (Get-Item -LiteralPath $OutputDirectory).FullName
+$rows = New-Object 'System.Collections.Generic.List[object]'
+$coverage = New-Object 'System.Collections.Generic.List[object]'
+$notes = New-Object 'System.Collections.Generic.List[string]'
+$snapshots = New-Object 'System.Collections.Generic.List[object]'
+$seen = @{}
+$sidCache = @{}
+$logonKeys = @{}
+$poolRx = '(?<![\p{L}\p{N}_\-.])' + [regex]::Escape($AppPool) + '(?![\p{L}\p{N}_\-.])'
+# Exact name boundaries reduce collisions with similarly named pools. XML/message fallback is intentional.
+$actionRx = '(?i)Stop-WebAppPool|Stop-IISAppPool|Restart-WebAppPool|Restart-IISAppPool|Start-WebAppPool|Start-IISAppPool|Remove-WebAppPool|Remove-IISAppPool|appcmd(?:\.exe)?\s+(?:stop|start|recycle|delete|set)\s+apppool|iisreset(?:\.exe)?|applicationPools|autoStart|rapidFailProtection|\.ApplicationPools|\.Stop\s*\(|\.Recycle\s*\(|Stop-Service|Restart-Service|Set-Service|net(?:\.exe)?\s+(?:stop|start)|sc(?:\.exe)?\s+(?:stop|start|config)|taskkill(?:\.exe)?|Stop-Process'
+$toolRx = '(?i)(?:^|[\\/\s"])(?:appcmd|iisreset|inetmgr|msdeploy|wmsvc|w3wp|powershell|pwsh|cmd|wscript|cscript|mmc|taskkill|sc|net|net1)\.exe\b'
+$serviceRx = '(?i)\bWAS\b|\bW3SVC\b|Windows Process Activation|World Wide Web Publishing|activation des processus Windows|publication World Wide Web|WMSVC|AppHostSvc'
+function Note([string]$Text) { $notes.Add($Text); Write-Warning $Text }
+function Resolve-Sid([string]$Sid) {
+    if ([string]::IsNullOrWhiteSpace($Sid) -or $Sid -eq '-') { return '' }
+    if (-not $sidCache.ContainsKey($Sid)) {
+        try { $sidCache[$Sid] = (New-Object Security.Principal.SecurityIdentifier($Sid)).Translate([Security.Principal.NTAccount]).Value }
+        catch { $sidCache[$Sid] = $Sid }
+    }
+    return $sidCache[$Sid]
+}
