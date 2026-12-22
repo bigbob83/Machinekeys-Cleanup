@@ -1,4 +1,20 @@
-Get-WmiObject -Namespace 'root\ccm\Policy\Machine\ActualConfig' `
-    -Class CCM_SoftwareDistribution |
-    Select-Object PKG_Name, PKG_PackageID, ADV_AdvertisementID |
-    Format-Table -AutoSize
+$AppPool = "NomDeTonAppPool"
+
+Get-WinEvent -FilterHashtable @{
+    LogName = 'Microsoft-IIS-Configuration/Operational'
+    StartTime = (Get-Date).AddDays(-7)
+} | Where-Object {
+    $_.Message -like "*$AppPool*"
+} | Select-Object TimeCreated, Id,
+    @{Name='Utilisateur';Expression={
+        if ($_.UserId) {
+            try {
+                $_.UserId.Translate(
+                    [System.Security.Principal.NTAccount]
+                ).Value
+            } catch {
+                $_.UserId.Value
+            }
+        }
+    }},
+    Message | Format-List
